@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fstudio3-mcp"
-version = "0.2.0"
+version = "0.7.0"
 description = "MCP server & engineering skill for Flexem FStudio 3 HMI projects"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -19,3 +19,6 @@ fstudio3-mcp = "fstudio3_mcp.server:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+fstudio3_mcp = ["data/*.json"]

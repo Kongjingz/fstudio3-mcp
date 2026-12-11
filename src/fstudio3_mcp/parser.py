@@ -12,12 +12,83 @@ FS_NS = "http://schemas.flexem.com/fs/model/1"
 XSI_NS = "http://www.w3.org/2001/XMLSchema-instance"
 NS = {"fs": FS_NS, "i": XSI_NS}
 
-# Known Flexem RegisterId mappings (LOCAL HMI registers verified on FStudio 3.0.15725.0)
-REGISTER_ID_MAP = {
+# Known RegisterId mappings by PLC/device family
+LOCAL_REGISTERS = {
     "254": ("LB", "Bit"),
     "65791": ("LW", "Word"),
 }
-REGISTER_NAME_TO_SPEC = {name: (rid, width) for rid, (name, width) in REGISTER_ID_MAP.items()}
+
+DELTA_DVP_REGISTERS = {
+    "0": ("X", "Bit"),
+    "1": ("Y", "Bit"),
+    "2": ("M", "Bit"),
+    "65545": ("D", "Word"),
+}
+
+FLEXEM_MODBUS_TCP_REGISTERS = {
+    "0": ("1X", "Bit"),
+    "1": ("0X", "Bit"),
+    "65539": ("3X", "Word"),
+    "65540": ("4X", "Word"),
+}
+
+PLC_REGISTER_MAP: dict[str, dict[str, tuple[str, str]]] = {
+    "LOCAL": LOCAL_REGISTERS,
+    "DELTA DVP": DELTA_DVP_REGISTERS,
+    "FL5-FC5 Modbus-TCP TAG": FLEXEM_MODBUS_TCP_REGISTERS,
+}
+
+_PLC_CATALOG_CACHE: list[dict[str, Any]] | None = None
+
+
+def _load_plc_catalog() -> list[dict[str, Any]]:
+    global _PLC_CATALOG_CACHE
+    if _PLC_CATALOG_CACHE is None:
+        import json
+
+        catalog_path = Path(__file__).resolve().parent / "data" / "plc_registers.json"
+        if catalog_path.exists():
+            _PLC_CATALOG_CACHE = json.loads(catalog_path.read_text(encoding="utf-8"))
+        else:
+            _PLC_CATALOG_CACHE = []
+    return _PLC_CATALOG_CACHE
+
+
+def list_supported_plcs(query: str | None = None) -> dict[str, Any]:
+    """Search across all 530 supported Flexem PLC drivers and their register tables."""
+    catalog = _load_plc_catalog()
+    matched = catalog
+    if query:
+        q = query.strip().lower()
+        matched = [
+            p for p in catalog
+            if q in p["plc_name"].lower() or q in p["brand"].lower() or q == p["plc_id"].lower()
+        ]
+    return {
+        "total_plc_drivers": len(catalog),
+        "matches": matched[:15] if query else [],
+    }
+
+
+def get_register_table(plc_name: str, plc_id: str | None = None) -> dict[str, tuple[str, str]] | None:
+    """Resolve register map by empirically verified map, PLCID/PLCName from plc_registers.json, or Modbus fallback."""
+    if plc_name in PLC_REGISTER_MAP:
+        return PLC_REGISTER_MAP[plc_name]
+
+    catalog = _load_plc_catalog()
+    if plc_id:
+        for entry in catalog:
+            if entry["plc_id"] == str(plc_id):
+                return {r["register_id"]: (r["name"], r["width"]) for r in entry["regs"]}
+    if plc_name:
+        for entry in catalog:
+            if entry["plc_name"] == plc_name:
+                return {r["register_id"]: (r["name"], r["width"]) for r in entry["regs"]}
+
+    if "modbus" in plc_name.lower():
+        return FLEXEM_MODBUS_TCP_REGISTERS
+    return None
+
 
 
 @dataclass
@@ -48,13 +119,114 @@ class ControlSummary:
     device_ids: list[str]
 
 
-def decode_raw_address(raw_el: ET.Element) -> str:
+
+HMI_MODELS: dict[str, dict[str, str]] = {
+    "7": {"size": "7", "model": "FE3370C", "hmi_id": "2410", "resolution": "800x480"},
+    "10": {"size": "10", "model": "FE6400WE", "hmi_id": "2440", "resolution": "1024x600"},
+    "15": {"size": "15", "model": "FE6156H", "hmi_id": "2120", "resolution": "1920x1080"},
+}
+
+
+def list_supported_models(query: str | None = None) -> dict[str, Any]:
+    """Return default 7/10/15 presets and search across all 105 Flexem HMI models."""
+    import json
+
+    catalog_path = Path(__file__).resolve().parent / "data" / "hmi_models.json"
+    all_models: list[dict[str, Any]] = []
+    if catalog_path.exists():
+        all_models = json.loads(catalog_path.read_text(encoding="utf-8"))
+
+    matched = all_models
+    if query:
+        q = query.strip().lower()
+        matched = [
+            m for m in all_models
+            if q in m["model"].lower() or q in m["hmi_id"].lower() or q in m["lcd_size"].lower() or q in m["resolution"].lower()
+        ]
+
+    return {
+        "default_presets": list(HMI_MODELS.values()),
+        "total_catalog_models": len(all_models),
+        "matches": matched[:20] if query else [],
+    }
+
+
+def list_devices(project_dir: str | Path) -> list[dict[str, Any]]:
+    """Parse HMI/System/ConnectInfo.cfg to list LOCAL HMI and configured external PLCs."""
+    cfg_path = Path(project_dir) / "HMI" / "System" / "ConnectInfo.cfg"
+    if not cfg_path.exists():
+        raise FileNotFoundError(f"ConnectInfo.cfg not found in {project_dir}")
+    root = ET.parse(cfg_path).getroot()
+
+    devices: list[dict[str, Any]] = []
+    local_id = root.findtext("fs:DeviceId", "", NS)
+    if local_id:
+        devices.append({
+            "alias": "LOCAL",
+            "plc_name": "LOCAL",
+            "plc_id": "LOCAL",
+            "port": "INTERNAL",
+            "device_id": local_id,
+        })
+
+    for port in root.findall(".//fs:LocalConnectionInfo/fs:Ports/fs:PortInfo", NS):
+        if port.findtext("fs:IsUsed", "false", NS).lower() != "true":
+            continue
+        devices.append({
+            "alias": port.findtext("fs:DeviceAlias", "", NS) or port.findtext("fs:PortName", "", NS),
+            "plc_name": port.findtext("fs:PLCName", "", NS),
+            "plc_id": port.findtext("fs:PLCID", "", NS),
+            "port": port.findtext("fs:PortName", "", NS),
+            "work_mode": port.findtext("fs:WorkMode", "", NS),
+            "baud": port.findtext("fs:Baud", "", NS),
+            "device_id": port.findtext("fs:DeviceId", "", NS),
+        })
+
+    for eth in root.findall(".//fs:EthernetConnectionInfo/fs:EthernetPLCInfos/*", NS) + root.findall(".//fs:EthernetConnectionInfo/fs:InternetPLCInfos/fs:InternetPLCInfo", NS):
+        dev_id = eth.findtext("fs:DeviceId", "", NS)
+        if dev_id:
+            ip = eth.findtext("fs:IPAddressInputInfo/fs:Fixed", "", NS) or eth.findtext("fs:IP", "", NS)
+            tcp_port = eth.findtext("fs:IPPort/fs:Constant", "", NS)
+            devices.append({
+                "alias": eth.findtext("fs:DeviceAlias", "", NS) or eth.findtext("fs:PLCName", "", NS),
+                "plc_name": eth.findtext("fs:PLCName", "", NS),
+                "plc_id": eth.findtext("fs:PLCID", "", NS),
+                "port": f"TCP:{tcp_port}" if tcp_port else "ETHERNET",
+                "ip": ip,
+                "device_id": dev_id,
+            })
+    return devices
+
+
+def _build_device_lookup(project_dir: str | Path) -> dict[str, dict[str, Any]]:
+    try:
+        return {d["device_id"]: d for d in list_devices(project_dir) if d.get("device_id")}
+    except FileNotFoundError:
+        return {}
+
+
+def decode_raw_address(raw_el: ET.Element, device_lookup: dict[str, dict[str, Any]] | None = None) -> str:
     reg_id = raw_el.findtext("fs:RegisterId", "", NS)
     main_addr = raw_el.findtext("fs:MainAddress", "0", NS) or "0"
-    if reg_id in REGISTER_ID_MAP:
-        prefix, _ = REGISTER_ID_MAP[reg_id]
-        return f"{prefix}{main_addr}"
-    return f"REG{reg_id}:{main_addr}" if reg_id else ""
+    dev_id = raw_el.findtext("fs:DeviceId", "", NS)
+    if not reg_id:
+        return ""
+
+    dev = (device_lookup or {}).get(dev_id)
+    alias = dev["alias"] if dev else ""
+    plc_name = dev["plc_name"] if dev else ""
+    plc_id = dev.get("plc_id") if dev else None
+
+    reg_table = get_register_table(plc_name, plc_id=plc_id)
+    if not reg_table and reg_id in LOCAL_REGISTERS:
+        reg_table = LOCAL_REGISTERS
+
+    if reg_table and reg_id in reg_table:
+        prefix, _ = reg_table[reg_id]
+        return f"{alias}:{prefix}{main_addr}" if alias and alias != "LOCAL" else f"{prefix}{main_addr}"
+
+    base = f"REG{reg_id}:{main_addr}"
+    return f"{alias}:{base}" if alias and alias != "LOCAL" else base
 
 
 def parse_project_meta(project_dir: str | Path) -> ProjectMeta:
@@ -124,6 +296,7 @@ def find_wcfg_by_id(project_dir: str | Path, screen_id_or_uid: str, category: st
 
 def get_screen_controls(project_dir: str | Path, screen_id_or_uid: str) -> dict[str, Any]:
     wcfg = find_wcfg_by_id(project_dir, screen_id_or_uid)
+    device_lookup = _build_device_lookup(project_dir)
     root = ET.parse(wcfg).getroot()
     graphicses = root.find("fs:Graphicses", NS)
     controls: list[dict[str, Any]] = []
@@ -133,7 +306,7 @@ def get_screen_controls(project_dir: str | Path, screen_id_or_uid: str) -> dict[
             pos = g.find("fs:DisplaySettings/fs:Position", NS)
             texts = [t.text for t in g.findall(".//fs:Text", NS) if t.text]
             raws = g.findall(".//fs:Raw", NS)
-            addresses = [decode_raw_address(r) for r in raws if decode_raw_address(r)]
+            addresses = [decode_raw_address(r, device_lookup) for r in raws if decode_raw_address(r, device_lookup)]
             reg_ids = [r.findtext("fs:RegisterId", "", NS) for r in raws if r.findtext("fs:RegisterId", "", NS)]
             widths = [r.findtext("fs:AddressWidth", "", NS) for r in raws if r.findtext("fs:AddressWidth", "", NS)]
             dev_ids = [r.findtext("fs:DeviceId", "", NS) for r in raws if r.findtext("fs:DeviceId", "", NS)]
@@ -187,6 +360,7 @@ def check_address_conflicts(project_dir: str | Path) -> dict[str, Any]:
 
 def inspect_project(project_dir: str | Path) -> dict[str, Any]:
     meta = parse_project_meta(project_dir)
+    devices = list_devices(project_dir)
     screens = list_screens(project_dir)
     basic_screens = [s for s in screens if s["category"] == "Basic"]
     db_path = Path(project_dir) / "HMI" / "System" / "fs2.s3db"
@@ -197,7 +371,68 @@ def inspect_project(project_dir: str | Path) -> dict[str, Any]:
         conn.close()
     return {
         "meta": asdict(meta),
+        "devices": devices,
         "total_screens": len(screens),
         "basic_screens": basic_screens,
         "sqlite_tables_count": len(db_tables),
+    }
+
+
+def read_variable_tags(project_dir: str | Path, device_alias: str | None = None) -> dict[str, Any]:
+    """Read VariableTagDetailsV2, VariableTagNodeInfo, VariableTagMapping, and VariableTagComments from fs2.s3db."""
+    import json
+
+    db_path = Path(project_dir) / "HMI" / "System" / "fs2.s3db"
+    if not db_path.exists():
+        raise FileNotFoundError(f"fs2.s3db not found in {project_dir}")
+
+    dev_lookup = _build_device_lookup(project_dir)
+    target_dev_id: str | None = None
+    if device_alias:
+        for dev in dev_lookup.values():
+            if device_alias.lower() in (dev.get("alias", "").lower(), dev.get("plc_name", "").lower()):
+                target_dev_id = dev["device_id"]
+                break
+        if target_dev_id is None:
+            raise ValueError(f"Device '{device_alias}' not found in ConnectInfo.cfg.")
+
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        details_rows = []
+        for r in conn.execute("SELECT DeviceId, TagDetails, IsDeleted FROM VariableTagDetailsV2 WHERE COALESCE(IsDeleted, 0) = 0").fetchall():
+            if target_dev_id and r["DeviceId"] != target_dev_id:
+                continue
+            raw_text = r["TagDetails"] or ""
+            parsed_details: Any = raw_text
+            if raw_text.lstrip().startswith(("{", "[")):
+                try:
+                    parsed_details = json.loads(raw_text)
+                except Exception:
+                    pass
+            dev = dev_lookup.get(r["DeviceId"], {})
+            details_rows.append({
+                "device_id": r["DeviceId"],
+                "device_alias": dev.get("alias", ""),
+                "plc_name": dev.get("plc_name", ""),
+                "tag_details": parsed_details,
+            })
+
+        nodes = [dict(r) for r in conn.execute("SELECT * FROM VariableTagNodeInfo").fetchall()]
+        comments = [
+            dict(r) for r in conn.execute("SELECT DeviceId, FullName, Comments FROM VariableTagComments").fetchall()
+            if not target_dev_id or r["DeviceId"] == target_dev_id
+        ]
+        mappings = [
+            dict(r) for r in conn.execute("SELECT Id, DeviceId, IsDeleted FROM VariableTagMapping WHERE COALESCE(IsDeleted, 0) = 0").fetchall()
+            if not target_dev_id or r["DeviceId"] == target_dev_id
+        ]
+    finally:
+        conn.close()
+
+    return {
+        "variable_tag_details_v2": details_rows,
+        "variable_tag_nodes": nodes,
+        "variable_tag_comments": comments,
+        "variable_tag_mappings": mappings,
     }
